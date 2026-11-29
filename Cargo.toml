@@ -1,0 +1,16 @@
+[package]
+name = "vork-faces"
+description = "Faces on vØrk storage: found on the user's photos, grouped into people, the photos tagged with them"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+libvork = { path = "../vork-storage/crates/libvork" }
+tokio = { version = "1", features = ["rt"] }
+tract-onnx = { version = "0.23", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[profile.release]
+lto = "thin"

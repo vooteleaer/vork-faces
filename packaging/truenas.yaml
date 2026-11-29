@@ -1,0 +1,27 @@
+# vork-faces as a TrueNAS SCALE custom app (Apps > Discover > Custom App, or
+# midclt call -j app.create): next to vØrk storage's app, reaching its vorkd
+# through the app socket only (vorkd --app-socket /data/apps/apps.sock), with
+# a token of its own (vork app add faces --library Photos,faces --write --keys
+# @create,@content,type,photo,photo.face,faces.*,person:*,face:*) in
+# /mnt/Storage/vork-faces/token, the program in bin/, the models in models/
+# (models/fetch.sh). No network; one CPU, so a NAS stays cool while it looks
+# at a photo library the first time. A program put in stage/ is installed at
+# the next start.
+services:
+  vork-faces:
+    image: alpine:3.20
+    network_mode: none
+    restart: unless-stopped
+    init: true
+    cpus: 1.0
+    stop_grace_period: 10s
+    volumes:
+      - /mnt/Storage/vork-faces:/app
+      - /mnt/Storage/vork-storage/apps:/apps:ro
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        if [ -f /app/stage/vork-faces ]; then install -m 755 /app/stage/vork-faces /app/bin/vork-faces && rm /app/stage/vork-faces; fi
+        exec /app/bin/vork-faces --store /apps --token-file /app/token --models /app/models --photos Photos --faces faces --every 1800

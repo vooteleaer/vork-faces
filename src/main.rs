@@ -35,6 +35,10 @@ const DECODED: [&str; 4] = ["image/jpeg", "image/png", "image/webp", "image/jpg"
 const PERSON: &str = "application/x-person";
 /// An original is looked at no bigger than this on its longest side.
 const MAX_SIDE: u32 = 2048;
+/// Faces records written in one transaction, at most, and at most this
+/// long after the first of them was looked at.
+const COMMIT: usize = 50;
+const COMMIT_TIME: Duration = Duration::from_secs(15);
 
 struct Conn {
     rt: tokio::runtime::Runtime,
@@ -231,6 +235,28 @@ impl Service {
         let next = AtomicUsize::new(0);
         let mut done = 0;
         let mut failed: Option<String> = None;
+        let mut steps: Vec<TxStep> = Vec::new();
+        let mut since = Instant::now();
+        // The faces records looked at so far, as one transaction.
+        let commit = |conn: &mut Conn, faces: &str, jobs: usize, steps: &mut Vec<TxStep>, done: &mut usize, failed: &mut Option<String>, next: &AtomicUsize, all: usize| {
+            if steps.is_empty() {
+                return;
+            }
+            let n = steps.len();
+            match conn.transaction(faces, std::mem::take(steps)) {
+                Ok(_) => {
+                    let before = *done;
+                    *done += n;
+                    if *done / 50 > before / 50 {
+                        eprintln!("vork-faces: {} photo(s) looked at, {:.2} s each ({} at a time)", *done, started.elapsed().as_secs_f32() / *done as f32, jobs);
+                    }
+                }
+                Err(e) => {
+                    next.store(all, Relaxed);
+                    failed.get_or_insert(e);
+                }
+            }
+        };
         std::thread::scope(|s| {
             type Looked = Result<(Vec<format::Face>, u32, u32, Option<String>), String>;
             let (tx, rx) = std::sync::mpsc::channel::<(usize, Looked)>();
@@ -292,16 +318,15 @@ impl Service {
                     Some(h) => TxStep::Set { id: h.clone(), attrs, unset: vec!["faces.unread".into()], data, blocks: None },
                     None => TxStep::Create { attrs, data },
                 };
-                if let Err(e) = self.conn.transaction(&self.faces, vec![step]) {
-                    next.store(todo.len(), Relaxed);
-                    failed.get_or_insert(e);
-                    continue;
+                if steps.is_empty() {
+                    since = Instant::now();
                 }
-                done += 1;
-                if done % 50 == 0 {
-                    eprintln!("vork-faces: {done} photo(s) looked at, {:.2} s each ({} at a time)", started.elapsed().as_secs_f32() / done as f32, self.jobs);
+                steps.push(step);
+                if steps.len() >= COMMIT || since.elapsed() >= COMMIT_TIME {
+                    commit(&mut self.conn, &self.faces, self.jobs, &mut steps, &mut done, &mut failed, &next, todo.len());
                 }
             }
+            commit(&mut self.conn, &self.faces, self.jobs, &mut steps, &mut done, &mut failed, &next, todo.len());
         });
         match failed {
             Some(e) if done == 0 => Err(e),

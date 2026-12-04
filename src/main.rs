@@ -1,5 +1,5 @@
 //! `vork-faces --photos LIB[,LIB] --faces LIB [--store DIR] [--token-file FILE]
-//! [--models DIR] [--every SECS] [--batch N] [--once] [--dry]`
+//! [--models DIR] [--every SECS] [--batch N] [--jobs N] [--once] [--dry]`
 //!
 //! Finds the faces on the user's photos and tells who they are, as Immich
 //! does, on vØrk storage: an app of the user's own node like any other. Each
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use libvork::{AttrValue, Client, RecordView, Request, Response, TxStep};
 
 fn usage() -> ! {
-    eprintln!("vork-faces --photos LIB[,LIB] --faces LIB [--store DIR] [--token-file FILE] [--models DIR] [--every SECS] [--batch N] [--once] [--dry]");
+    eprintln!("vork-faces --photos LIB[,LIB] --faces LIB [--store DIR] [--token-file FILE] [--models DIR] [--every SECS] [--batch N] [--jobs N] [--once] [--dry]");
     std::process::exit(2)
 }
 
@@ -188,6 +188,8 @@ struct Service {
     photos: Vec<String>,
     faces: String,
     batch: usize,
+    /// Photos looked at at once (`--jobs`).
+    jobs: usize,
     /// Says what it would tag, changing no photo.
     dry: bool,
     /// With `dry`: the new people's faces as pictures here, to see.
@@ -205,29 +207,76 @@ impl Service {
     }
 
     /// Looks at photos with no faces record (or one by other models), at
-    /// most `batch`: how many it looked at.
+    /// most `batch`, `jobs` at a time: how many it looked at. Each worker
+    /// reads and looks on a connection of its own; the records are written
+    /// here, in order of finishing.
     fn find(&mut self) -> Result<usize, String> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let index: HashMap<(String, String), RecordView> = self.conn.query(&self.faces, &[])?.into_iter().filter_map(|r| Some((self.photo_of(&r)?, r))).collect();
-        let mut done = 0;
-        let started = Instant::now();
-        for ns in self.photos.clone() {
-            let photos = self.conn.query(&ns, &["type^=image/"])?;
-            for r in photos.iter().filter(|r| !r.blocks.is_empty()) {
-                let key = (ns.clone(), r.id.clone());
-                let had = index.get(&key);
+        // What to look at: (library, photo, its faces record if it has one).
+        let mut todo: Vec<(String, RecordView, Option<String>)> = Vec::new();
+        'libraries: for ns in self.photos.clone() {
+            for r in self.conn.query(&ns, &["type^=image/"])?.into_iter().filter(|r| !r.blocks.is_empty()) {
+                let had = index.get(&(ns.clone(), r.id.clone()));
                 if had.is_some_and(|h| text(h, "faces.model").as_deref() == Some(detect::MODEL)) {
                     continue;
                 }
-                if done >= self.batch {
-                    return Ok(done);
+                if todo.len() >= self.batch {
+                    break 'libraries;
                 }
-                let (found, w, h, why) = match picture(&mut self.conn, &ns, r) {
-                    Ok(img) => (self.models.faces(&img)?, img.width(), img.height(), None),
-                    // Not to be tried again each round: said, with no faces.
-                    Err(e) => (Vec::new(), 0, 0, Some(e)),
+                todo.push((ns.clone(), r, had.map(|h| h.id.clone())));
+            }
+        }
+        let started = Instant::now();
+        let next = AtomicUsize::new(0);
+        let mut done = 0;
+        let mut failed: Option<String> = None;
+        std::thread::scope(|s| {
+            type Looked = Result<(Vec<format::Face>, u32, u32, Option<String>), String>;
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, Looked)>();
+            for _ in 0..self.jobs.max(1) {
+                let tx = tx.clone();
+                let (todo, next, models) = (&todo, &next, &self.models);
+                let (store, token) = (self.conn.store.clone(), self.conn.token.clone());
+                s.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+                    let client = match Conn::open(&rt, &store, &token) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = tx.send((usize::MAX, Err(e)));
+                            return;
+                        }
+                    };
+                    let mut conn = Conn { rt, client, store, token };
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some((ns, r, _)) = todo.get(i) else { break };
+                        let looked = match picture(&mut conn, ns, r) {
+                            Ok(img) => models.faces(&img).map(|f| (f, img.width(), img.height(), None)),
+                            // Not to be tried again each round: said, with no faces.
+                            Err(e) => Ok((Vec::new(), 0, 0, Some(e))),
+                        };
+                        if tx.send((i, looked)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for (i, looked) in rx {
+                let (found, w, h, why) = match looked {
+                    Ok(l) => l,
+                    Err(e) => {
+                        // The models or a worker's connection failing: the
+                        // rest waits for the next round.
+                        next.store(todo.len(), Relaxed);
+                        failed.get_or_insert(e);
+                        continue;
+                    }
                 };
+                let (ns, r, had) = &todo[i];
                 let mut attrs = vec![
-                    ("faces.library".into(), AttrValue::Str(self.ids[&ns].clone())),
+                    ("faces.library".into(), AttrValue::Str(self.ids[ns].clone())),
                     ("faces.photo".into(), AttrValue::Str(r.id.clone())),
                     ("faces.model".into(), AttrValue::Str(detect::MODEL.into())),
                     ("faces.count".into(), AttrValue::Int(found.len() as i64)),
@@ -240,17 +289,28 @@ impl Service {
                 }
                 let data = Some(format::encode(&found));
                 let step = match had {
-                    Some(h) => TxStep::Set { id: h.id.clone(), attrs, unset: vec!["faces.unread".into()], data, blocks: None },
+                    Some(h) => TxStep::Set { id: h.clone(), attrs, unset: vec!["faces.unread".into()], data, blocks: None },
                     None => TxStep::Create { attrs, data },
                 };
-                self.conn.transaction(&self.faces, vec![step])?;
+                if let Err(e) = self.conn.transaction(&self.faces, vec![step]) {
+                    next.store(todo.len(), Relaxed);
+                    failed.get_or_insert(e);
+                    continue;
+                }
                 done += 1;
                 if done % 50 == 0 {
-                    eprintln!("vork-faces: {done} photo(s) looked at, {:.1} s each", started.elapsed().as_secs_f32() / done as f32);
+                    eprintln!("vork-faces: {done} photo(s) looked at, {:.2} s each ({} at a time)", started.elapsed().as_secs_f32() / done as f32, self.jobs);
                 }
             }
+        });
+        match failed {
+            Some(e) if done == 0 => Err(e),
+            Some(e) => {
+                eprintln!("vork-faces: {e}");
+                Ok(done)
+            }
+            None => Ok(done),
         }
-        Ok(done)
     }
 
     /// Tags faces with who they are: those known, and new people for faces
@@ -402,6 +462,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut store, mut token_file, mut models, mut photos, mut faces) = (None, None, PathBuf::from("models"), Vec::new(), None);
     let (mut every, mut batch, mut once, mut dry, mut crops) = (600u64, 500usize, false, false, None);
+    let mut jobs = 4usize;
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
         match a.as_str() {
@@ -412,6 +473,7 @@ fn main() {
             "--faces" => faces = Some(val()),
             "--every" => every = val().parse().unwrap_or_else(|_| usage()),
             "--batch" => batch = val().parse().unwrap_or_else(|_| usage()),
+            "--jobs" => jobs = val().parse().ok().filter(|&n: &usize| n >= 1).unwrap_or_else(|| usage()),
             "--once" => once = true,
             "--dry" => dry = true,
             "--crops" => crops = Some(PathBuf::from(val())),
@@ -457,7 +519,7 @@ fn main() {
             }
         }
     }
-    let mut s = Service { conn, ids, models, photos, faces, batch, dry, crops, cache: HashMap::new() };
+    let mut s = Service { conn, ids, models, photos, faces, batch, jobs, dry, crops, cache: HashMap::new() };
     eprintln!("vork-faces: faces on {} into {}", s.photos.join(", "), s.faces);
     loop {
         let looked = s.find().unwrap_or_else(|e| {

@@ -367,7 +367,7 @@ impl Service {
                 names.insert(r.id.clone(), text(&r, "name").unwrap_or_default());
             }
             for r in self.conn.query(&ns, &["type^=image/"])? {
-                let t: Vec<cluster::Tag> = r
+                let mut t: Vec<cluster::Tag> = r
                     .attrs
                     .iter()
                     .filter_map(|(k, v)| Some((k.strip_prefix("person:")?, v)))
@@ -379,9 +379,14 @@ impl Service {
                                 names.entry(p.to_string()).or_insert_with(|| n.clone());
                             }
                         }
-                        cluster::Tag { person: p.to_string(), bbox: attr(&r, &format!("face:{p}")).and_then(boxed) }
+                        cluster::Tag { person: p.to_string(), bbox: attr(&r, &format!("face:{p}")).and_then(boxed), not: false }
                     })
                     .collect();
+                // Faces the user said aren't someone's (vork-photos' `notface:`).
+                t.extend(r.attrs.iter().filter_map(|(k, v)| {
+                    let p = k.strip_prefix("notface:")?;
+                    Some(cluster::Tag { person: p.to_string(), bbox: Some(boxed(v)?), not: true })
+                }));
                 if !t.is_empty() {
                     tags.insert((ns.clone(), r.id.clone()), t);
                 }

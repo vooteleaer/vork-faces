@@ -28,6 +28,8 @@ pub struct Found {
 pub struct Tag {
     pub person: String,
     pub bbox: Option<[f32; 4]>,
+    /// The face in `bbox` is not theirs (the user said so: `notface:`).
+    pub not: bool,
 }
 
 /// Who a face is: someone known, or the `n`th new person of a plan.
@@ -80,7 +82,7 @@ pub fn plan(faces: &[Found], tags: &HashMap<(String, String), Vec<Tag>>) -> Plan
         by_photo.entry(&f.photo).or_default().push(i);
     }
     for (photo, list) in &by_photo {
-        for t in tags.get(*photo).into_iter().flatten() {
+        for t in tags.get(*photo).into_iter().flatten().filter(|t| !t.not) {
             let Some(b) = t.bbox else { continue };
             let best = list.iter().copied().filter(|&i| whose[i].is_none()).max_by(|&x, &y| iou(&faces[x].bbox, &b).total_cmp(&iou(&faces[y].bbox, &b)));
             if let Some(i) = best.filter(|&i| iou(&faces[i].bbox, &b) >= 0.3) {
@@ -95,7 +97,11 @@ pub fn plan(faces: &[Found], tags: &HashMap<(String, String), Vec<Tag>>) -> Plan
             known.entry(p.as_str()).or_default().push(i);
         }
     }
-    let on_photo = |photo: &(String, String), person: &str| tags.get(photo).is_some_and(|t| t.iter().any(|t| t.person == person));
+    let on_photo = |photo: &(String, String), person: &str| tags.get(photo).is_some_and(|t| t.iter().any(|t| !t.not && t.person == person));
+    // A face the user said isn't `person`'s.
+    let not_theirs = |f: &Found, person: &str| {
+        tags.get(&f.photo).is_some_and(|t| t.iter().any(|t| t.not && t.person == person && t.bbox.is_some_and(|b| iou(&f.bbox, &b) >= 0.3)))
+    };
 
     // Faces of no one: someone known, if near enough and clearly so. One
     // face per person per photo: the nearest.
@@ -117,7 +123,7 @@ pub fn plan(faces: &[Found], tags: &HashMap<(String, String), Vec<Tag>>) -> Plan
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         let Some(&(best, s)) = scores.first() else { continue };
         let next = scores.get(1).map_or(-1.0, |x| x.1);
-        if s < SAME || s - next < MARGIN || on_photo(&f.photo, best) {
+        if s < SAME || s - next < MARGIN || on_photo(&f.photo, best) || not_theirs(f, best) {
             continue;
         }
         let key = (&f.photo, best.to_string());
@@ -216,7 +222,7 @@ mod tests {
             face("p6", 0.1, e(7, 6, 0.1)), // once only: no one
         ];
         let mut tags = HashMap::new();
-        tags.insert(("photos".to_string(), "p1".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.11, 0.1, 0.2, 0.2]) }]);
+        tags.insert(("photos".to_string(), "p1".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.11, 0.1, 0.2, 0.2]), not: false }]);
         let p = plan(&faces, &tags);
         assert!(p.tags.contains(&(2, Who::Known("mikk".into()))));
         assert!(!p.tags.iter().any(|(i, _)| *i == 0), "a face tagged already stays as it is");
@@ -233,7 +239,7 @@ mod tests {
         // Two faces like Mikk on one photo: only the nearer is him.
         let faces = vec![face("p1", 0.1, e(0, 1, 0.1)), face("p2", 0.1, e(0, 1, 0.3)), face("p2", 0.5, e(0, 1, 0.12))];
         let mut tags = HashMap::new();
-        tags.insert(("photos".to_string(), "p1".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]) }]);
+        tags.insert(("photos".to_string(), "p1".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]), not: false }]);
         let p = plan(&faces, &tags);
         assert_eq!(p.tags, [(2, Who::Known("mikk".into()))]);
     }
@@ -243,8 +249,18 @@ mod tests {
         // As near to Mikk as to Lauri: neither.
         let faces = vec![face("p1", 0.1, e(0, 1, 0.0)), face("p2", 0.1, e(1, 0, 0.0)), face("p3", 0.1, e(0, 1, 1.0))];
         let mut tags = HashMap::new();
-        tags.insert(("photos".to_string(), "p1".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]) }]);
-        tags.insert(("photos".to_string(), "p2".to_string()), vec![Tag { person: "lauri".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]) }]);
+        tags.insert(("photos".to_string(), "p1".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]), not: false }]);
+        tags.insert(("photos".to_string(), "p2".to_string()), vec![Tag { person: "lauri".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]), not: false }]);
+        assert!(plan(&faces, &tags).tags.is_empty());
+    }
+
+    #[test]
+    fn not_them_stays_so() {
+        // Like Mikk, but the user said this face on p2 isn't him.
+        let faces = vec![face("p1", 0.1, e(0, 1, 0.1)), face("p2", 0.1, e(0, 1, 0.2))];
+        let mut tags = HashMap::new();
+        tags.insert(("photos".to_string(), "p1".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]), not: false }]);
+        tags.insert(("photos".to_string(), "p2".to_string()), vec![Tag { person: "mikk".into(), bbox: Some([0.1, 0.1, 0.2, 0.2]), not: true }]);
         assert!(plan(&faces, &tags).tags.is_empty());
     }
 }
